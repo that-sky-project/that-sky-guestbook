@@ -3,13 +3,14 @@
 //
 // that-sky-guestbook - multi-slot Sky guest (Local) account manager.
 //
-// Sky.exe build 426499 facts used here:
-//   AccountServerClient::AddRequest     VA 0x1419d6930
-//   AccountLoginRequest vtable          VA 0x141f723e0
+// Sky.exe build 0.35.6.433304 facts used here:
+//   AccountLoginRequest::serialize      RVA 0x19F9C40 (signature scanned)
+//   authinfo deserializer               RVA 0x0ED78D0 (signature scanned)
 //   AccountLoginRequest.type offset     +0x68   (0 = Local, 12 = Steam)
-//   login request auth fields: user +0x90 (16), device +0xa0 (16), key +0xc0 (32)
-//   authinfo deserializer               VA 0x140e8bc30
+//   login request auth fields: user +0x90 (16), device +0xa0 (16), key +0xb0 (32)
 //     target layout: user +0x00 (16), device +0x10 (16), key +0x20 (32)
+// Older build 426499 used AddRequest 0x1419d6930 / vtable 0x141f723e0 /
+// serializer 0x141985f50 / parser 0x140e8bc30.
 //
 // The client never persists Local authinfo by itself, so this mod stores the
 // parsed authinfo per slot and injects it into the next Local login request.
@@ -18,7 +19,11 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
+#if __has_include("htmodloader/htmod.h")
+#include "htmodloader/htmod.h"
+#else
 #include "includes/htmod.h"
+#endif
 #include "imgui.h"
 
 #define MAX_SLOTS 12
@@ -96,6 +101,17 @@ static bool allZero(const void *p, size_t n) {
     const unsigned char *b = (const unsigned char *)p;
     for (size_t i = 0; i < n; i++) if (b[i]) return false;
     return true;
+}
+
+/* Log only the first 8 bytes of key material; never the whole credential. */
+static void log_hex8(const char *tag, const void *p) {
+    if (!readable(p, 8)) {
+        logf("  %s=<unreadable>\n", tag);
+        return;
+    }
+    const unsigned char *b = (const unsigned char *)p;
+    logf("  %s=%02x%02x%02x%02x%02x%02x%02x%02x\n", tag,
+         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 }
 
 static void log_stack(const char *tag) {
@@ -244,6 +260,95 @@ static int newSlotFromAuth(const unsigned char *auth) {
     return i;
 }
 
+/* ------------------------------------------------------------ signatures */
+
+static size_t module_size(uintptr_t base) {
+    auto dos = (PIMAGE_DOS_HEADER)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    return nt->OptionalHeader.SizeOfImage;
+}
+
+static uintptr_t find_bytes(uintptr_t start, size_t size,
+                            const unsigned char *pat, size_t len) {
+    if (!start || size < len) return 0;
+    for (uintptr_t p = start; p + len <= start + size; ++p) {
+        if (*(const unsigned char *)p == pat[0]
+                && memcmp((const void *)p, pat, len) == 0)
+            return p;
+    }
+    return 0;
+}
+
+/*
+ * 0.35.6.433304:
+ *   AccountLoginRequest::serialize  RVA 0x19F9C40
+ *   authinfo deserializer           RVA 0x0ED78D0
+ *
+ * The serializer is the function immediately after the tiny getter for
+ * "/account/auth/login"; the getter is `push rbp; mov rbp,rsp; lea rax,[str];
+ * pop rbp; ret`.  This survives most code shifts without hardcoding the VA.
+ */
+static uintptr_t find_login_serializer(uintptr_t base, size_t size) {
+    const char *endpoint = "/account/auth/login";
+    uintptr_t str = find_bytes(base, size, (const unsigned char *)endpoint,
+                               strlen(endpoint));
+    if (!str) return 0;
+    static const unsigned char getter_pre[] = {0x55, 0x48, 0x89, 0xE5};
+    static const unsigned char ser_pro[] = {
+        0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
+        0xB8, 0x78, 0x10, 0x00, 0x00
+    };
+    for (uintptr_t p = base; p + 9 < base + size; ++p) {
+        // lea rax, [rip + disp32]
+        if (*(const unsigned char *)p != 0x48
+                || *(const unsigned char *)(p + 1) != 0x8D
+                || *(const unsigned char *)(p + 2) != 0x05)
+            continue;
+        int32_t disp = *(const int32_t *)(p + 3);
+        if (p + 7 + disp != str) continue;
+        if (p < base + 4 || memcmp((const void *)(p - 4), getter_pre, 4) != 0)
+            continue;
+        if (*(const unsigned char *)(p + 7) != 0x5D
+                || *(const unsigned char *)(p + 8) != 0xC3)
+            continue;
+        uintptr_t q = p + 9;
+        while (q < base + size && *(const unsigned char *)q == 0xCC) ++q;
+        if (q + sizeof(ser_pro) <= base + size
+                && memcmp((const void *)q, ser_pro, sizeof(ser_pro)) == 0)
+            return q;
+    }
+    return 0;
+}
+
+/*
+ * The login-response switch compares the JSON key "authinfo" as a movabs
+ * immediate, then calls the deserializer.  Find that call target.
+ */
+static uintptr_t find_authinfo_parser(uintptr_t base, size_t size) {
+    static const unsigned char pat[] = {
+        0x48, 0xBA, 'a', 'u', 't', 'h', 'i', 'n', 'f', 'o'
+    };
+    static const unsigned char parse_pro[] = {
+        0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC
+    };
+    for (uintptr_t p = base; p + sizeof(pat) + 0x50 < base + size; ++p) {
+        if (*(const unsigned char *)p != pat[0]
+                || memcmp((const void *)p, pat, sizeof(pat)) != 0)
+            continue;
+        for (int j = (int)sizeof(pat); j < 0x50; ++j) {
+            if (*(const unsigned char *)(p + j) != 0xE8) continue;
+            int32_t rel = *(const int32_t *)(p + j + 1);
+            uintptr_t tgt = p + j + 5 + rel;
+            if (tgt < base || tgt + sizeof(parse_pro) >= base + size) continue;
+            if (memcmp((const void *)tgt, parse_pro, sizeof(parse_pro)) == 0)
+                return tgt;
+        }
+    }
+    return 0;
+}
+
 /* --------------------------------------------------------------- hooks */
 
 // AccountServerClient::AddRequest(client, request) -> bool
@@ -271,6 +376,8 @@ static char __fastcall hook_addreq(void *client, void *req) {
                  !allZero((char *)req + 0xa0, 16),
                  !allZero((char *)req + 0xb0, 16),
                  !allZero((char *)req + 0xc0, 32));
+            log_hex8("key_b0_before", (char *)req + 0xb0);
+            log_hex8("key_c0_before", (char *)req + 0xc0);
 
             if (gSelected >= 0 && gSelected < gSlotCount && gSlots[gSelected].valid) {
                 // Existing guest slot: force Local + inject saved authinfo.
@@ -281,7 +388,9 @@ static char __fastcall hook_addreq(void *client, void *req) {
                 }
                 memcpy((char *)req + 0x90, gSlots[gSelected].auth + 0x00, 16);
                 memcpy((char *)req + 0xa0, gSlots[gSelected].auth + 0x10, 16);
-                memcpy((char *)req + 0xc0, gSlots[gSelected].auth + 0x20, 32);
+                memcpy((char *)req + 0xb0, gSlots[gSelected].auth + 0x20, 32);
+                log_hex8("key_b0_after", (char *)req + 0xb0);
+                log_hex8("key_c0_after", (char *)req + 0xc0);
                 logf("  -> slot %d: type 0 + injected authinfo\n", gSelected);
             } else if (gSelected == -2) {
                 // New guest: force Local, leave authinfo empty.
@@ -315,12 +424,54 @@ static login_ser_t gOrigLoginSer = nullptr;
 static void __fastcall hook_login_ser(void *self, void *b, void *c) {
     if (self && readable((char *)self + 0x68, 4)) {
         int type = *(int *)((char *)self + 0x68);
-        logf("=== serialize type=%d user=%d device=%d key_b0=%d key_c0=%d ===\n",
-             type,
+        gLoginSeen++;
+        gLastType = type;
+        gLastChanged = false;
+        gPending = -1;
+        logf("=== serialize #%d type=%d selected=%d ===\n",
+             gLoginSeen, type, gSelected);
+        logf("  before: user=%d device=%d key_b0=%d\n",
              !allZero((char *)self + 0x90, 16),
              !allZero((char *)self + 0xa0, 16),
-             !allZero((char *)self + 0xb0, 16),
-             !allZero((char *)self + 0xc0, 32));
+             !allZero((char *)self + 0xb0, 32));
+        log_hex8("key_b0_before", (char *)self + 0xb0);
+
+        if (gSelected >= 0 && gSelected < gSlotCount && gSlots[gSelected].valid) {
+            // Existing guest slot: force Local + inject saved authinfo.
+            gPending = gSelected;
+            *(int *)((char *)self + 0x68) = 0;
+            gLastChanged = (type != 0);
+            memcpy((char *)self + 0x90, gSlots[gSelected].auth + 0x00, 16);
+            memcpy((char *)self + 0xa0, gSlots[gSelected].auth + 0x10, 16);
+            memcpy((char *)self + 0xb0, gSlots[gSelected].auth + 0x20, 32);
+            logf("  -> slot %d: type 0 + injected authinfo\n", gSelected);
+        } else if (gSelected == -2) {
+            // New guest: force Local, leave authinfo empty.
+            gPending = -2;
+            *(int *)((char *)self + 0x68) = 0;
+            gLastChanged = (type != 0);
+            logf("  -> new guest: type 0, no authinfo\n");
+        } else {
+            // Steam main: do nothing.
+            logf("  -> main (Steam): unchanged\n");
+        }
+
+        logf("  after: type=%d user=%d device=%d key_b0=%d\n",
+             *(int *)((char *)self + 0x68),
+             !allZero((char *)self + 0x90, 16),
+             !allZero((char *)self + 0xa0, 16),
+             !allZero((char *)self + 0xb0, 32));
+        log_hex8("key_b0_after", (char *)self + 0xb0);
+
+        const char *mode = gSelected == -1
+            ? T("Main", "大号")
+            : (gSelected == -2
+                ? T("New guest", "新建小号")
+                : (gSelected < gSlotCount ? gSlots[gSelected].name : "?"));
+        snprintf(gStatus, sizeof(gStatus),
+                 gChinese ? "登录 #%d  type=%d  模式=%s"
+                          : "login #%d  type=%d  mode=%s",
+                 gLoginSeen, type, mode);
     }
     if (gOrigLoginSer) gOrigLoginSer(self, b, c);
 }
@@ -339,7 +490,17 @@ static char __fastcall hook_parse_auth(void *target, void *ctx, void *json) {
                 logf("=== created new guest slot %d (%s) ===\n", i, gSlots[i].name);
             }
         } else if (gPending >= 0 && gPending < gSlotCount) {
-            memcpy(gSlots[gPending].auth, target, 64);
+            unsigned char *auth = gSlots[gPending].auth;
+            const unsigned char *src = (const unsigned char *)target;
+            memcpy(auth, src, 16);       // user
+            memcpy(auth + 16, src + 16, 16);  // device
+            if (!allZero(src + 0x20, 32)) {
+                memcpy(auth + 32, src + 0x20, 32);
+            } else if (!allZero(auth + 32, 32)) {
+                // Older/upgraded servers may echo an empty key; keep the
+                // working credential instead of clobbering it with zeros.
+                log_hex8("response_key_empty_keep", auth + 32);
+            }
             gSlots[gPending].valid = true;
             saveSlots();
             logf("=== refreshed slot %d authinfo ===\n", gPending);
@@ -468,16 +629,30 @@ extern "C" __declspec(dllexport) HTStatus HTMLAPI HTModOnInit(void *reserved) {
          (unsigned long long)gBase, (unsigned long)st.pid, gSlotCount, gSelected,
          gChinese ? "zh" : "en");
 
-    void *fnAdd = (void *)(gBase + 0x19d6930);
-    void *fnSer = (void *)(gBase + 0x1985f50);
-    void *fnParse = (void *)(gBase + 0x0e8bc30);
-    HTStatus s1 = HTAsmHookCreateRaw(gSelf, fnAdd, (void *)&hook_addreq, (void **)&gOrigAddReq);
+    size_t img = module_size(gBase);
+    uintptr_t serVa = find_login_serializer(gBase, img);
+    uintptr_t parseVa = find_authinfo_parser(gBase, img);
+    bool serFallback = false, parseFallback = false;
+    if (!serVa) {
+        serVa = gBase + 0x19F9C40;   // 0.35.6.433304 fallback
+        serFallback = true;
+    }
+    if (!parseVa) {
+        parseVa = gBase + 0x0ED78D0; // 0.35.6.433304 fallback
+        parseFallback = true;
+    }
+    void *fnSer = (void *)serVa;
+    void *fnParse = (void *)parseVa;
+    logf("signature scan img=%llx ser=%llx(%s) parse=%llx(%s)\n",
+         (unsigned long long)img, (unsigned long long)serVa,
+         serFallback ? "fallback" : "scan",
+         (unsigned long long)parseVa, parseFallback ? "fallback" : "scan");
+
     HTStatus s2 = HTAsmHookCreateRaw(gSelf, fnSer, (void *)&hook_login_ser, (void **)&gOrigLoginSer);
     HTStatus s3 = HTAsmHookCreateRaw(gSelf, fnParse, (void *)&hook_parse_auth, (void **)&gOrigParseAuth);
     HTStatus se = HTAsmHookEnable(gSelf, HT_ALL_HOOKS);
-    logf("hook addreq=%d ser=%d parse=%d enableAll=%d\n", s1, s2, s3, se);
+    logf("hook ser=%d parse=%d enableAll=%d\n", s2, s3, se);
     if (se != HT_SUCCESS) {
-        HTAsmHookEnable(gSelf, fnAdd);
         HTAsmHookEnable(gSelf, fnSer);
         HTAsmHookEnable(gSelf, fnParse);
         logf("individual enable attempted\n");

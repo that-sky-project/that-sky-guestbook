@@ -19,13 +19,17 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 
 SDK="${HTML_SDK:-./html-sdk}"
-if [ ! -f "$SDK/includes/htmodloader/includes/htmod.h" ]; then
+if [ -f "$SDK/include/htmodloader/htmod.h" ]; then
+  # Official SDK layout: sdk/include/htmodloader/htmod.h
+  INC="-I$SDK/include -I$SDK/include/imgui-1.92.2b"
+elif [ -f "$SDK/includes/htmodloader/includes/htmod.h" ]; then
+  # Legacy local layout: includes/htmodloader/includes/htmod.h
+  INC="-I$SDK/includes/htmodloader -I$SDK/includes/imgui-1.92.2b"
+else
   echo "HTModLoader SDK not found at: $SDK" >&2
   echo "Download the HTML SDK from the HTModLoader releases and set HTML_SDK." >&2
   exit 1
 fi
-
-INC="-I$SDK/includes/htmodloader -I$SDK/includes/imgui-1.92.2b"
 CFLAGS="-O2 -ffunction-sections -fdata-sections -static -s -mavx -msse -Wall \
   -Wno-unused-const-variable -Wno-unused-function -Wno-missing-braces \
   -finput-charset=UTF-8 -fexec-charset=UTF-8"

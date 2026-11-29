@@ -32,17 +32,18 @@ A client-side multi-slot local account manager for the Sky PC client (technical 
 
 ## 技术实现 / Technical notes
 
-测试版本：Sky.exe build **426499**（PC / Steam edition）。不同版本的偏移会变化。
+测试版本：Sky.exe build **0.35.6.433304**（PC / Steam edition）。
+较早的 426499 使用 AddRequest `0x1419d6930` / vtable `0x141f723e0` /
+serializer `0x141985f50` / parser `0x140e8bc30`，新版已不再使用这些固定地址。
 
-客户端侧关键位置：
+客户端侧关键位置（0.35.6.433304）：
 
-| 用途 | 地址（VA） |
+| 用途 | 地址（RVA） |
 | --- | --- |
-| `AccountServerClient::AddRequest` | `0x1419d6930` |
-| `AccountLoginRequest` 的 vtable | `0x141f723e0` |
+| `AccountLoginRequest::serialize` | `0x19F9C40`（运行时特征码扫描，失败时回退此值） |
+| authinfo 反序列化 | `0x0ED78D0`（运行时特征码扫描，失败时回退此值） |
 | `AccountLoginRequest.type` 偏移 | `+0x68` |
-| 登录请求 authinfo 字段 | `user +0x90` (16), `device +0xa0` (16), `key +0xc0` (32) |
-| authinfo 反序列化 | `0x140e8bc30` |
+| 登录请求 authinfo 字段 | `user +0x90` (16), `device +0xa0` (16), `key +0xb0` (32) |
 | authinfo 目标布局 | `user +0x00` (16), `device +0x10` (16), `key +0x20` (32) |
 
 账号类型字符串表（节选）：
@@ -56,12 +57,17 @@ A client-side multi-slot local account manager for the Sky PC client (technical 
 
 实现思路：
 
-1. Hook `AddRequest`，在登录请求入队前按当前槽位改写 `type` 并注入 authinfo；
-2. Hook authinfo 反序列化，在登录响应到达后保存 64 字节的 `user/device/key`；
+1. 通过 `/account/auth/login` 字符串 getter 定位 `AccountLoginRequest::serialize`
+   （特征码扫描，失败回退 RVA `0x19F9C40`）；在序列化前按当前槽位改写 `type`
+   并注入 authinfo；
+2. Hook authinfo 反序列化（特征码扫描，失败回退 RVA `0x0ED78D0`），在登录响应
+   到达后保存 64 字节的 `user/device/key`；
 3. 客户端本身不会持久化 Local 账号的 authinfo，因此由本 mod 逐槽位保存并在下次登录时注入；
 4. 注入字段是二进制：16 字节 user UUID、16 字节 device UUID、32 字节 key。
 
-> 说明：在测试环境中服务端只按 `user`/`device` 识别账号，`key` 字段未参与校验；不同服务端实现可能不同。
+> 说明：旧测试服只按 `user`/`device` 识别账号，`key` 未参与校验；服务器升级后引擎会把
+> 32 字节 `key` 的 hex 作为账号请求的 `x-session-token` 使用，因此 `key` 不能是全 0，
+> 首次写入时应使用随机值并在后续启动中保持不变。不同服务端实现可能不同。
 
 ## 构建 / Build
 
